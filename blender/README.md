@@ -8,6 +8,9 @@ extended. They are a starting point for a Godot version of Tilecrawl, not final 
 | Path | Contents |
 |---|---|
 | `scripts/build_dungeon_kit.py` | Builds every asset, bakes its textures, exports it and renders previews |
+| `scripts/kitlib.py` | Shared geometry helpers, paint material and kit piece generators |
+| `scripts/build_dungeon_room.py` | Builds and renders a full room from the kit pieces |
+| `dungeon_room/` | The room's .blend file and renders |
 | `dungeon/dungeon_kit.blend` | All assets as editable objects, plus a small room assembled from them |
 | `dungeon/glb/` | One `.glb` file per asset, ready to import into Godot |
 | `dungeon/textures/` | Baked colour, roughness and normal maps for each asset |
@@ -26,6 +29,30 @@ extended. They are a starting point for a Godot version of Tilecrawl, not final 
 | `dungeon_chest` | Plank chest with a rounded lid, iron bands, rivets and a lock plate |
 | `dungeon_barrel` | Sixteen staves with four iron hoops |
 | `dungeon_torch_sconce` | Iron wall bracket and torch, with an emissive flame and a point light |
+
+## Room render
+
+`scripts/build_dungeon_room.py` builds and renders a full room from the same pieces:
+
+    python blender/scripts/build_dungeon_room.py blender/dungeon_room
+    python blender/scripts/build_dungeon_room.py blender/dungeon_room --quick   # small, fast test
+
+It writes `dungeon_room/dungeon_room.blend` and four renders in `dungeon_room/renders/`: a wide
+view, an eye-level view toward the dais, the dais, and a storage corner.
+
+- **The room.** A hall 16 x 12 inches (40 x 30 ft) with 3 inch walls, a plank door, an open
+  archway into a lit corridor, four pillars (one broken, its drums fallen), a raised dais with
+  stairs and an altar, braziers, banners, wall torches, barrels, crates, a chest, rubble, grit and
+  two puddles. It is deliberately roomy, with open floor between features.
+- **The materials.** Render-only Cycles shaders, not the baked kit paint. Stone layers broad
+  stains and cool patches, value break-up, hairline cracks, scene-wide contact grime, moss in low
+  shaded places, worn edges, dust on upward faces and damp creeping up the walls, with a faint
+  vertical brush streak so it stays hand-made rather than photo-real. Wood, iron (with rust) and
+  cloth follow the same approach.
+- **The light.** Torches, braziers and candles carry the scene, with a cool overhead fill so
+  shadows read blue-grey, and a light haze so the fire has a glow.
+
+The shared pieces live in `scripts/kitlib.py`, used by both the kit and the room script.
 
 ## Conventions
 
