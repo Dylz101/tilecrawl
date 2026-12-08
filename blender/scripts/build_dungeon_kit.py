@@ -263,7 +263,7 @@ def paint_material(name, kind):
     ef2 = N.new('ShaderNodeMath'); ef2.operation = 'MULTIPLY'; L.new(ef.outputs[0], ef2.inputs[0]); ef2.inputs[1].default_value = 0.6
     col = mix(N, L, col, srgb(hi), ef2.outputs[0])
     # wash: dark tinted pooling in recesses (ambient occlusion)
-    ao = N.new('ShaderNodeAmbientOcclusion'); ao.samples = 16; ao.inputs['Distance'].default_value = 0.14
+    ao = N.new('ShaderNodeAmbientOcclusion'); ao.samples = 16; ao.only_local = True; ao.inputs['Distance'].default_value = 0.14
     wash = maprange(N, L, ao.outputs['AO'], 0.25, 1.0, 0.85, 0.0)
     wc = {'stone': '#2b2a33', 'wood_v': '#2a1a10', 'wood_h': '#2a1a10', 'iron': '#5a2e16', 'cloth': '#3a2e1c'}[kind]
     col = mix(N, L, col, srgb(wc), wash)
@@ -546,6 +546,9 @@ def bake(ob, res):
     bpy.ops.object.mode_set(mode='OBJECT')
     scene.render.engine = 'CYCLES'; scene.cycles.device = 'CPU'
     scene.render.bake.margin = 6; scene.render.bake.use_clear = True; scene.render.bake.target = 'IMAGE_TEXTURES'
+    # every asset is built at the origin: hide the others so they cannot darken this bake
+    hidden = [o for o in scene.objects if o is not ob and o.type == 'MESH' and not o.hide_render]
+    for o in hidden: o.hide_render = True
     imgs = {}
     for kind, cs in (('albedo', 'sRGB'), ('roughness', 'Non-Color'), ('normal', 'Non-Color')):
         img = bpy.data.images.new(f'{ob.name}_{kind}', res, res, alpha=False)
@@ -566,6 +569,7 @@ def bake(ob, res):
     run_bake('roughness', 'ROUGHNESS', 2)
     run_bake('normal', 'NORMAL', 4, normal_space='TANGENT')
     for m, n in nodes: m.node_tree.nodes.remove(n)
+    for o in hidden: o.hide_render = False
     fm = bpy.data.materials.new(ob.name + '_baked'); fm.use_nodes = True
     N, L = fm.node_tree.nodes, fm.node_tree.links
     bsdf = N.get('Principled BSDF')

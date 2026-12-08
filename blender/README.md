@@ -101,5 +101,9 @@ produces the same assets. Change a seed to get a new variation of a piece.
 ## Change log
 
 - Rebuild 2: tile and stair sides are faced with stone courses instead of filler; wall ends are
-  finished stone; no more dark gap at the base of corners (chips only on top edges); solid chest
-  lid ends; barrel lid seams stay inside the lid; stone faces are chiselled and more varied in tone.
+  finished stone; solid chest lid ends; barrel lid seams stay inside the lid; stone faces are
+  chiselled and more varied in tone; stone chips are kept to top edges.
+- Rebuild 3: fixed dark, sharp-edged patches in the baked colour maps. All assets are built at the
+  origin, and the wash layer was picking up the other overlapping assets during each bake. Each
+  bake now sees only its own asset. (The dark arch beside the chest in the sample room is the
+  chest's cast shadow, not a gap in the corner piece.)
