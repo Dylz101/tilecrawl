@@ -92,7 +92,14 @@ produces the same assets. Change a seed to get a new variation of a piece.
 
 - Texture coordinates come from an automatic unwrap. That is fine for baked maps, but hand
   unwrapping would use the texture space better.
-- There is one detail level per asset. A game build would add lower-detail versions for distance.
+- There is one detail level per asset. A game build would add lower-detail versions for distance;
+  the stairs and corner are the heaviest pieces.
 - The flame is a static emissive shape, as a placeholder for an animated effect.
-- These were made by script, not hand-sculpted. They show the kit's structure and conventions; a
-  sculpting pass in Blender would add detail a script cannot.
+- These were made by script, not hand-sculpted. Stone faces carry scripted chisel relief and a
+  painted chisel pattern; a sculpting pass in Blender would add detail a script cannot.
+
+## Change log
+
+- Rebuild 2: tile and stair sides are faced with stone courses instead of filler; wall ends are
+  finished stone; no more dark gap at the base of corners (chips only on top edges); solid chest
+  lid ends; barrel lid seams stay inside the lid; stone faces are chiselled and more varied in tone.

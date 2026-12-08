@@ -68,7 +68,7 @@ class Builder:
         t.free()
 
     def block(self, size, loc, rot=(0, 0, 0), mat=M_STONE, tint=None, bevel=0.03, inset=0.04,
-              chip=0.008, dome=0.004, segs=2, corner_chips=1, nose=None):
+              chip=0.008, dome=0.004, segs=2, corner_chips=1, nose=None, detail=None):
         """A bevelled, slightly irregular solid: one stone, plank or strap."""
         rng = self.rng
         sx, sy, sz = size
@@ -78,7 +78,7 @@ class Builder:
             v.co = Vector((v.co.x * sx, v.co.y * sy, v.co.z * sz))
         b = min(bevel, 0.42 * min(sx, sy, sz))
         if b > 0.002:
-            bmesh.ops.bevel(t, geom=t.verts[:] + t.edges[:], offset=b, segments=segs, profile=0.55,
+            bmesh.ops.bevel(t, geom=t.verts[:] + t.edges[:], offset=b, segments=segs, profile=0.7,
                             affect='EDGES', clamp_overlap=True)
         t.normal_update()
         big = [f for f in t.faces if max(abs(f.normal.x), abs(f.normal.y), abs(f.normal.z)) > 0.999]
@@ -90,12 +90,28 @@ class Builder:
                 d = dome * (0.5 + rng.random())
                 for v in f.verts:
                     v.co += f.normal * d
+            if detail is None:
+                detail = mat == M_STONE and min(sx, sy, sz) > 0.1
+            if detail:  # chisel the faces: subdivide and displace the flat interior with fractal noise
+                es = list({e for f in big if f.is_valid for e in f.edges})
+                bmesh.ops.subdivide_edges(t, edges=es, cuts=3, use_grid_fill=True)
+                t.normal_update()
+                off2 = Vector((rng.random() * 90, rng.random() * 90, rng.random() * 90))
+                half = (sx / 2, sy / 2, sz / 2)
+                for v in t.verts:
+                    nn = v.normal
+                    k = max(range(3), key=lambda a: abs(nn[a]))
+                    if abs(nn[k]) < 0.9: continue
+                    dmin = min(half[a] - abs(v.co[a]) for a in range(3) if a != k)
+                    w = max(0.0, min(1.0, (dmin - b) / 0.06))
+                    if w > 0:
+                        v.co += nn * (noise.fractal(v.co * 6.0 + off2, 0.6, 2.0, 4) * 0.011 * w)
         off = Vector((rng.random() * 50, rng.random() * 50, rng.random() * 50))
         for v in t.verts:
             v.co += noise.noise_vector(v.co * 2.6 + off) * chip
         for _ in range(corner_chips):
             if rng.random() < 0.55:
-                c = Vector((rng.choice((-1, 1)) * sx / 2, rng.choice((-1, 1)) * sy / 2, rng.choice((-1, 1)) * sz / 2))
+                c = Vector((rng.choice((-1, 1)) * sx / 2, rng.choice((-1, 1)) * sy / 2, sz / 2))  # top corners only
                 r = min(sx, sy, sz) * (0.25 + rng.random() * 0.25)
                 for v in t.verts:
                     d = (v.co - c).length
@@ -131,6 +147,7 @@ class Builder:
             for j in range(len(prof) - 1):
                 try: t.faces.new((A[j], B[j], B[j + 1], A[j + 1]))
                 except ValueError: pass
+        bmesh.ops.recalc_face_normals(t, faces=t.faces[:])
         m = Matrix.Translation(Vector(loc)) @ Euler(rot).to_matrix().to_4x4()
         bmesh.ops.transform(t, matrix=m, verts=t.verts)
         self.append(t, mat, tint or srgb(self.rng.choice(WOOD)))
@@ -165,8 +182,30 @@ def run(bld, x0, x1, z0, h, yc, depth, rng, lmin=0.45, lmax=0.85, gap=0.035, sta
         bld.block(size, loc, rot=(0, 0, (rng.random() - 0.5) * 0.012), tint=tint)
         x += L + gap
 
-def stone_tint(rng):
-    return srgb(rng.choice(PICKED)) if rng.random() < 0.18 else srgb(rng.choice(STONE))
+def stone_tint(rng, mul=1.0):
+    m = mul * (0.86 + rng.random() * 0.26)
+    return srgb(rng.choice(PICKED), m) if rng.random() < 0.22 else srgb(rng.choice(STONE), m)
+
+def tile_base(bld, rng, top=-0.06, bottom=-0.5):
+    """Slab under a tile: a hidden core faced on all four sides with two courses of stone."""
+    bld.block((1.88, 1.88, top - bottom), (0, 0, (top + bottom) / 2), tint=srgb(MORTAR), bevel=0, inset=0, chip=0, corner_chips=0, dome=0, detail=False)
+    hs = [(top - bottom) * 0.52, (top - bottom) * 0.48]
+    for side in range(4):
+        along_x = side < 2
+        sgn = 1 if side % 2 == 0 else -1
+        a0, a1 = (-1.0, 1.0) if along_x else (-0.94, 0.94)
+        z = bottom
+        for ci, h in enumerate(hs):
+            x = a0 + (0.0 if ci == 0 else -0.2 * rng.random())
+            x = max(x, a0)
+            while x < a1 - 0.01:
+                L = 0.38 + rng.random() * 0.42
+                if a1 - (x + L) < 0.2: L = a1 - x
+                c = x + L / 2
+                size, loc = ((L - 0.03, 0.06, h - 0.025), (c, sgn * 0.97, z + h / 2)) if along_x else ((0.06, L - 0.03, h - 0.025), (sgn * 0.97, c, z + h / 2))
+                bld.block(size, loc, tint=stone_tint(rng, 0.78), bevel=0.018, inset=0.0, dome=0, chip=0.006, detail=False)
+                x += L
+            z += h
 
 # ---------------------------------------------------------------- materials
 def mix(N, L, a, b, fac, blend='MIX'):
@@ -210,7 +249,11 @@ def paint_material(name, kind):
         vo = N.new('ShaderNodeTexVoronoi'); L.new(co, vo.inputs['Vector']); vo.inputs['Scale'].default_value = 26.0
         pits = maprange(N, L, vo.outputs['Distance'], 0.02, 0.09, 0.0, 1.0)
         mb = N.new('ShaderNodeMath'); mb.operation = 'MULTIPLY'; L.new(nz.outputs['Fac'], mb.inputs[0]); L.new(pits, mb.inputs[1])
-        bump_src = mb.outputs[0]; bump_amt = 0.22
+        ch = N.new('ShaderNodeTexWave'); L.new(co, ch.inputs['Vector']); ch.wave_type = 'BANDS'; ch.bands_direction = 'DIAGONAL'
+        ch.inputs['Scale'].default_value = 34.0; ch.inputs['Distortion'].default_value = 3.0; ch.inputs['Detail'].default_value = 2.0
+        chisel = maprange(N, L, ch.outputs['Fac'], 0.0, 1.0, 0.0, 0.3)
+        ad = N.new('ShaderNodeMath'); ad.operation = 'ADD'; L.new(mb.outputs[0], ad.inputs[0]); L.new(chisel, ad.inputs[1])
+        bump_src = ad.outputs[0]; bump_amt = 0.32
     # drybrush: light, streaky, only on convex edges
     hi = {'stone': '#c4bba8', 'wood_v': '#b08a5c', 'wood_h': '#b08a5c', 'iron': '#a8adb6', 'cloth': '#c9b88f'}[kind]
     edge = maprange(N, L, geo.outputs['Pointiness'], 0.535, 0.6, 0.0, 1.0)
@@ -258,7 +301,7 @@ def new_coll(name):
 
 def floor_tile(name, seed, cracked=False):
     bld = Builder(seed); rng = bld.rng
-    bld.block((2.0, 2.0, 0.44), (0, 0, -0.28), tint=srgb(MORTAR, 1.6), bevel=0.06, inset=0.0, chip=0.01, corner_chips=0, dome=0)
+    tile_base(bld, rng)
     for cx in (-0.5, 0.5):
         for cy in (-0.5, 0.5):
             lay = rng.choice(('whole', 'split2', 'split3', 'split2', 'split3'))
@@ -310,8 +353,9 @@ def caps(bld, x0, x1, rng, z=1.78, y=0.75, axis='x'):
         x += L + 0.03
 
 def wall_core(bld, x0, x1, top=1.95, y=0.75, axis='x'):
+    x0, x1 = x0 + 0.05, x1 - 0.05   # recessed behind the end stones
     size, loc = ((x1 - x0, 0.42, top), ((x0 + x1) / 2, y, top / 2)) if axis == 'x' else ((0.42, x1 - x0, top), (y, (x0 + x1) / 2, top / 2))
-    bld.block(size, loc, tint=srgb(MORTAR), bevel=0.0, inset=0.0, chip=0.0, corner_chips=0, dome=0)
+    bld.block(size, loc, tint=srgb(MORTAR), bevel=0.0, inset=0.0, chip=0.0, corner_chips=0, dome=0, detail=False)
 
 def wall_straight(name, seed):
     bld = Builder(seed); rng = bld.rng
@@ -343,9 +387,8 @@ def wall_doorway(name, seed):
     bld = Builder(seed); rng = bld.rng
     W, H = 0.42, 1.42
     hs = [0.49, 0.47, 0.46, 0.36]
-    for x0, x1 in ((-1, -W), (W, 1)):
-        wall_core(bld, x0, x1)
-    bld.block((2 * W, 0.42, 1.95 - H), (0, 0.75, H + (1.95 - H) / 2), tint=srgb(MORTAR), bevel=0, inset=0, chip=0, corner_chips=0, dome=0)
+    wall_core(bld, -1, -W + 0.03); wall_core(bld, W - 0.03, 1)
+    bld.block((2 * W, 0.42, 1.95 - H - 0.04), (0, 0.75, H + 0.04 + (1.95 - H - 0.04) / 2), tint=srgb(MORTAR), bevel=0, inset=0, chip=0, corner_chips=0, dome=0, detail=False)
     z = 0
     for i, h in enumerate(hs[:3]):
         run(bld, -1, -W, z, h, 0.75, 0.47, rng, start=(0.3 if i % 2 else None), tint_fn=lambda: stone_tint(rng))
@@ -378,21 +421,24 @@ def wall_doorway(name, seed):
     return bld.finish(name, new_coll(name))
 
 def stairs(name, seed):
-    """Four steps rising toward +Y: one elevation level (1 inch) over one tile."""
+    """Four steps rising toward +Y: one elevation level (1 inch) over one tile, built as stacked courses."""
     bld = Builder(seed); rng = bld.rng
-    bld.block((2.0, 2.0, 0.44), (0, 0, -0.28), tint=srgb(MORTAR, 1.6), bevel=0.06, inset=0.0, chip=0.01, corner_chips=0, dome=0)
+    tile_base(bld, rng)
+    base = -0.06
     for i in range(4):
-        y0 = -1 + 0.5 * i; top = 0.25 * (i + 1)
-        x = -1 + 0.015
-        while x < 0.98:
-            L = 0.55 + rng.random() * 0.5
-            if 0.985 - (x + L) < 0.3: L = 0.985 - x
-            bld.block((L - 0.03, 0.5 - 0.02, 0.25 - 0.02), (x + L / 2, y0 + 0.25, top - 0.125), tint=stone_tint(rng),
-                      bevel=0.03, dome=0.004, nose=0.025)
-            x += L
-        # the step's hidden core (supports the steps above)
-        if i < 3:
-            bld.block((1.96, 0.5, top - 0.02), (0, y0 + 0.75, top / 2), tint=srgb(MORTAR), bevel=0, inset=0, chip=0, corner_chips=0, dome=0)
+        y0 = -1 + 0.5 * i
+        for k in range(i + 1):
+            z0 = base if k == 0 else 0.25 * k
+            z1 = 0.25 * (k + 1)
+            tread = k == i
+            x = -1 + 0.015 - (0.0 if (i + k) % 2 == 0 else 0.25)
+            x = max(x, -0.985)
+            while x < 0.98:
+                L = 0.5 + rng.random() * 0.5
+                if 0.985 - (x + L) < 0.3: L = 0.985 - x
+                bld.block((L - 0.03, 0.5 - 0.02, z1 - z0 - 0.02), (x + L / 2, y0 + 0.25, (z0 + z1) / 2), tint=stone_tint(rng, 1.0 if tread else 0.9),
+                          bevel=0.03, dome=0.004 if tread else 0.0, nose=0.025 if tread else None)
+                x += L
     return bld.finish(name, new_coll(name))
 
 def chest(name, seed):
@@ -414,7 +460,8 @@ def chest(name, seed):
         bld.block((W + 0.02, 2 * R * math.sin(math.pi / (2 * n)) * 1.08, 0.05), (0, y, z), rot=(math.pi / 2 - a, 0, 0),
                   mat=M_WOODH, tint=wood(), bevel=0.01, inset=0, chip=0.004, dome=0, corner_chips=0)
     for xx in (-W / 2 + 0.01, W / 2 - 0.01):  # lid ends
-        bld.lathe([(0, 0), (R * 0.98, 0)], (xx, 0, cz), rot=(0, math.pi / 2, 0), segs=12, a0=math.pi / 2, a1=3 * math.pi / 2, close=False, mat=M_WOODV, tint=wood())
+        bld.lathe([(0.0, -0.022), (R * 0.97, -0.022), (R * 0.97, 0.022), (0.0, 0.022)], (xx, 0, cz), rot=(0, math.pi / 2, 0), segs=16,
+                  a0=math.pi / 2, a1=3 * math.pi / 2, close=False, mat=M_WOODV, tint=wood())
     # iron bands over the lid and down the front and back
     for xx in (-W / 2 + 0.14, W / 2 - 0.14):
         for k in range(n):
@@ -451,8 +498,11 @@ def barrel(name, seed):
         bld.lathe(band, (0, 0, 0), segs=40, mat=M_IRON, tint=srgb(IRON[0]))
     bld.cyl(Re - T + 0.01, Re - T + 0.01, 0.04, (0, 0, H - 0.06), segs=32, mat=M_WOODH, tint=srgb(WOOD[2]))
     bld.cyl(Re - T + 0.01, Re - T + 0.01, 0.04, (0, 0, 0.06), segs=32, mat=M_WOODH, tint=srgb(WOOD[1]))
-    for k in range(4):  # lid boards
-        bld.block((0.008, 2 * (Re - T) * 0.95, 0.006), (-0.24 + k * 0.16, 0, H - 0.038), mat=M_WOODH, tint=srgb('#2a1c12'), bevel=0, inset=0, chip=0, dome=0, corner_chips=0)
+    rl = Re - T + 0.01
+    for k in range(4):  # seams between the lid boards, clipped to the lid's circle
+        xk = -0.21 + k * 0.14
+        half = math.sqrt(max(rl * rl - xk * xk, 0.0)) * 0.92
+        bld.block((0.008, 2 * half, 0.006), (xk, 0, H - 0.038), mat=M_WOODH, tint=srgb('#2a1c12'), bevel=0, inset=0, chip=0, dome=0, corner_chips=0, detail=False)
     return bld.finish(name, new_coll(name))
 
 def torch_sconce(name, seed):
