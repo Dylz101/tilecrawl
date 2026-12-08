@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Tilecrawl UI dev</title>
+<script type="importmap">{"imports":{"three":"/node_modules/three/build/three.module.js","three/addons/":"/node_modules/three/examples/jsm/"}}</script>
+</head><body>
+<script type="module">
+// Same boot and query parameters as dev/app.html, with the real page (index.src.html: fonts, CSS,
+// markup) and the interface mounted. Extra parameters for scripted screenshots:
+//   sheet=style|layout|light|view|key|pieces   open a sheet
+//   entry=<n>        select key entry n and fly to it (instantly)
+//   hidden=1         hide controls        legend=1   open the shortcut legend
+//   busy=1           show the busy state   seedtext=<text>  type into the seed field and press Load
+//   hash=1           mirror the code into location.hash, as the published page does
+//   empty=1          the interface before the first dungeon (nothing is generated)
+//   filter=encounter,trap  q=<search>  panel=0 (rail)  tip=<n> (marker tooltip)  coach=1  quality=low
+//   delay=<ms>       wait before declaring the page ready (lets swatch chips paint)
+import { createApp } from '/src/app.js';
+import { decodeCode } from '/src/code.js';
+import { mountUI } from '/src/ui/index.js';
+const q = new URLSearchParams(location.search);
+const src = await (await fetch('/index.src.html')).text();
+const doc = new DOMParser().parseFromString(src, 'text/html');
+for (const sel of ['link[rel="stylesheet"]', 'style#tc-style']) document.head.append(doc.querySelector(sel));
+document.body.insertAdjacentHTML('afterbegin', src.split('<!--tc:markup-->')[1].split('<!--/tc:markup-->')[0]);
+const labelLayer = document.getElementById('labels');
+const app = createApp({ canvas: document.getElementById('scene'), labelLayer });
+window.app = app;
+app.syncHash = q.get('hash') === '1';
+const ui = q.get('ui') === '0' ? null : mountUI(app, document.getElementById('ui'), { labelLayer, coach: q.get('coach') === '1' });
+window.ui = ui;
+const s = (q.get('code') && decodeCode(q.get('code'))) || {};
+for (const k of ['seed', 'style']) if (q.has(k)) s[k] = q.get(k);
+for (const k of ['size', 'density', 'corridors', 'dressing', 'elevation', 'hazards']) if (q.has(k)) s[k] = +q.get(k);
+const flag = (k, d) => q.has(k) ? q.get(k) !== '0' && q.get(k) !== 'false' : d;
+const cut = q.get('cutaway');
+app.setView({ mood: q.get('mood') || 'lamp', preset: q.get('view') || 'iso', cutaway: cut == null ? 0 : cut === 'true' ? 1 : (+cut || 0), labels: flag('labels', true),
+  revealSecrets: flag('secrets', false), turntable: flag('turntable', false), animate: false });
+if (flag('empty', false)) {   // the state before the first dungeon arrives: never generate
+  ui?.previewBusy(true);
+  await document.fonts.ready;
+  requestAnimationFrame(() => requestAnimationFrame(() => { window.__ready = true; }));
+  await new Promise(() => {});
+}
+if (q.has('quality')) app.stage.setQuality(q.get('quality'));
+const t0 = performance.now();
+await app.generate(s);
+const genMs = performance.now() - t0;
+const vs = {};
+for (const k of ['az', 'el', 'dist', 'tx', 'ty', 'tz']) if (q.has(k)) vs[k] = +q.get(k);
+if (Object.keys(vs).length) app.stage.setViewState(vs);
+if (cut) app.build.setCutaway(+cut || (cut === 'true' ? 1 : 0), true);
+if (ui) {
+  await document.fonts.ready;
+  if (q.has('sheet')) ui.openSheet(q.get('sheet'));
+  if (q.has('entry')) { await new Promise(r => requestAnimationFrame(r)); ui.selectEntry(+q.get('entry'), { fly: true, instant: true }); }
+  if (q.has('seedtext')) { ui.openSheet('layout'); ui.setSeedText(q.get('seedtext')); ui.useSeed(); }
+  if (q.has('filter')) for (const f of q.get('filter').split(',')) ui.toggleFilter(f);
+  if (q.has('q')) ui.setQuery(q.get('q'));
+  if (q.get('panel') === '0') ui.setPanel(false);
+  if (q.has('tip')) ui.showMarkerTip(+q.get('tip'));
+  if (q.get('scroll') === 'end') { const b = document.getElementById('tc-sheet-key'); b.scrollTop = b.scrollHeight; }
+  if (flag('legend', false)) ui.setLegend(true);
+  if (flag('busy', false)) ui.previewBusy(true);
+  if (flag('hidden', false)) ui.setHidden(true);
+}
+let frames = 0;
+const off = app.stage.onFrame(() => {
+  frames++;
+  if (frames === 3) {
+    setTimeout(() => { window.__ready = true; }, +(q.get('delay') || 0));
+    window.__stats = { ...app.stats(), genMs };
+    off();
+    // Software GL is too slow for a live loop during screenshots: keep the drawn frame unless anim=1.
+    if (!flag('anim', false)) {
+      const r = app.stage.renderer, real = r.render.bind(r);
+      r.render = () => {};
+      window.__renderOnce = () => { real(app.stage.scene, app.stage.camera); return app.stats(); };
+    }
+  }
+  return frames < 3;   // keep frames coming until three complete ones are drawn
+});
+app.stage.requestRender();
+</script>
+</body></html>

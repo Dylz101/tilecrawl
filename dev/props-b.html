@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>props-b dev</title>
+<style>html,body{margin:0;height:100%;background:#2a2c30;overflow:hidden}canvas{display:block;width:100%;height:100%}
+.lab{position:fixed;font:11px/1.1 monospace;color:#10151c;background:#e9e4d6cc;padding:1px 4px;border-radius:2px;transform:translate(-50%,0);pointer-events:none;white-space:nowrap}
+#hud{position:fixed;left:8px;top:6px;font:11px monospace;color:#cfd6e0;pointer-events:none}</style>
+<script type="importmap">{"imports":{"three":"/node_modules/three/build/three.module.js","three/addons/":"/node_modules/three/examples/jsm/"}}</script>
+</head><body><canvas id="c"></canvas><div id="hud"></div>
+<script type="module">
+import * as THREE from 'three';
+import { BUILDERS, VARIANTS } from '/src/props/geom/b/index.js';
+import { PROPS } from '/src/props/catalog.js';
+
+const q = new URLSearchParams(location.search);
+// the miniatures are shelved (SPEC 7.1): left out of the overview unless asked for with types=
+const ALL = Object.keys(BUILDERS).filter(t => !t.startsWith('mini_'));
+const close = q.get('close');
+const types = close ? [close] : (q.get('types') ? q.get('types').split(',') : ALL);
+const only = q.has('variant') ? +q.get('variant') : null;
+const style = q.get('style') || 'cavern';
+const paint = q.get('paint') === '1';
+const az = +(q.get('az') ?? (close ? 15 : 25)) * Math.PI / 180, el = +(q.get('el') ?? (close ? 30 : 38)) * Math.PI / 180;
+const cols = +(q.get('cols') || 0);
+const detail = q.get('detail') || 'high';
+const kel = +(q.get('kel') ?? 20) * Math.PI / 180, kaz = +(q.get('kaz') ?? -50) * Math.PI / 180;
+
+const canvas = document.getElementById('c');
+const W = innerWidth, H = innerHeight;
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(devicePixelRatio); renderer.setSize(W, H, false);
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.05;
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0x2a2c30);
+
+// materials: paint=1 tries the real paint module, anything missing falls back to flat colours
+const PLAIN = { stone: 0x8c8780, wood: 0x7a5434, iron: 0x55565c, gold: 0xc89a3c, bone: 0xd6ccb0, cloth: 0x7c2a26, glow: 0x58e8d4, crystal: 0x8fe8f0, base: 0x0e0f11, primer: 0x84878b, flame: 0xffa040 };
+function plain() {
+  const m = {};
+  for (const k in PLAIN) {
+    m[k] = k === 'flame' ? new THREE.MeshBasicMaterial({ color: PLAIN[k], vertexColors: true })
+      : new THREE.MeshStandardMaterial({ color: PLAIN[k], roughness: k === 'iron' ? 0.55 : 0.85, metalness: k === 'iron' ? 0.5 : 0, vertexColors: true,
+        emissive: k === 'glow' ? PLAIN[k] : (k === 'crystal' ? 0x205058 : 0), emissiveIntensity: k === 'glow' ? 1.6 : 1, flatShading: k === 'crystal' });
+  }
+  return m;
+}
+let mats = null, matNote = 'plain';
+try {
+  const pm = await import('/src/props/materials.js');
+  let set = null;
+  if (paint) { try { set = (await import('/src/paint/materials.js')).createMaterialSet(style); matNote = 'paint'; } catch (e) { console.warn('paint failed', e); matNote = 'props-a placeholders'; } }
+  mats = pm.createPropMaterials(set, style); if (!paint) matNote = 'props-a placeholders';
+} catch (e) { console.warn('materials fallback', e); mats = plain(); }
+for (const k in PLAIN) if (!mats[k]) mats[k] = plain()[k];
+
+// lights: one warm raking key with shadows, weak cool fill
+const key = new THREE.DirectionalLight(0xffe2c4, 2.6);
+key.position.set(-9, 6, 7); key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048); key.shadow.bias = -0.0004; key.shadow.normalBias = 0.01;
+scene.add(key, key.target);
+scene.add(new THREE.HemisphereLight(0xa8bce0, 0x5a5856, 0.55));
+const fill = new THREE.DirectionalLight(0x8aa8e8, 0.35); fill.position.set(8, 5, -6); scene.add(fill);
+
+// layout
+const maxW = Math.max(...types.map(t => Math.max(PROPS[t].w, PROPS[t].d)));
+const cell = close ? Math.max(1.0, maxW + 0.45) : 2.7;
+const items = [];
+// wall props go in the back row so their test walls do not hide the floor props
+if (!close) types.sort((a, b) => (PROPS[b].mount === 'wall') - (PROPS[a].mount === 'wall'));
+for (const t of types) { const n = only != null ? 1 : (VARIANTS[t] || 1); for (let v = 0; v < n; v++) items.push({ t, v: only != null ? only : v }); }
+const ncol = cols || (close ? (items.length <= 3 ? items.length : Math.ceil(items.length / 2)) : (items.length > 16 ? 8 : 4));
+const nrow = Math.ceil(items.length / ncol);
+const group = new THREE.Group(); scene.add(group);
+const labels = [];
+const stats = [];
+items.forEach((it, i) => {
+  const cx = (i % ncol) * cell, cz = Math.floor(i / ncol) * cell;
+  const def = PROPS[it.t];
+  const parts = BUILDERS[it.t](it.v, { detail });
+  const g = new THREE.Group();
+  const bb = new THREE.Box3(); let tris = 0;
+  for (const p of parts) {
+    const m = new THREE.Mesh(p.geometry, mats[p.slot] || mats.stone);
+    m.castShadow = m.receiveShadow = p.slot !== 'flame' && p.slot !== 'glow';
+    g.add(m); p.geometry.computeBoundingBox(); bb.union(p.geometry.boundingBox); tris += p.geometry.attributes.position.count / 3;
+  }
+  g.position.set(cx, 0, cz);
+  if (def.mount === 'wall') {
+    // test wall: back face of the prop lies on z = 0 of the wall plane
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(cell - 0.1, 2.2, 0.5), new THREE.MeshStandardMaterial({ color: 0x8f8a82, roughness: 0.95 }));
+    wall.position.set(cx, 1.1, cz - 0.25); wall.castShadow = wall.receiveShadow = true; group.add(wall);
+    g.position.z = cz; g.position.y = 0.45;
+  }
+  group.add(g);
+  const sz = new THREE.Vector3(); bb.getSize(sz);
+  const ok = sz.x <= def.w + 0.02 && sz.z <= def.d + 0.02 && bb.max.y <= def.h + 0.02;
+  stats.push({ type: it.t, variant: it.v, tris, size: [sz.x, sz.y, sz.z].map(x => +x.toFixed(3)), min: bb.min.toArray().map(x => +x.toFixed(3)), max: bb.max.toArray().map(x => +x.toFixed(3)), cat: [def.w, def.d, def.h], ok });
+  labels.push({ pos: new THREE.Vector3(cx, 0, cz + def.d / 2 + (close ? 0.12 : 0.55)), text: `${it.t} #${it.v} ${tris}${ok ? '' : ' !'}` });
+});
+window.__stats = stats;
+
+// floor: plain mid grey, a little oversize
+const gw = (ncol - 1) * cell, gd = (nrow - 1) * cell;
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(gw + 8, gd + 8), new THREE.MeshStandardMaterial({ color: 0x8c8b89, roughness: 0.95 }));
+floor.rotation.x = -Math.PI / 2; floor.position.set(gw / 2, 0, gd / 2); floor.receiveShadow = true; scene.add(floor);
+
+// camera: three-quarter, fitted to the grid
+const maxH = Math.max(...items.map(i => PROPS[i.t].h));
+const centre = new THREE.Vector3(gw / 2, close ? Math.max(0.3, maxH * 0.4) : 0.4, gd / 2);
+const cam = new THREE.PerspectiveCamera(close ? 30 : 32, W / H, 0.1, 200);
+const fovV = THREE.MathUtils.degToRad(cam.fov), aspect = W / H;
+const needW = gw + (close ? cell + 0.6 : 2.6), needD = gd + 2.4;
+const distW = (needW / 2) / (Math.tan(fovV / 2) * aspect) , distD = (needD / 2) / Math.tan(fovV / 2) / Math.sin(Math.max(el, 0.6)) * 0.62;
+const radius = Math.max(distW * (close ? 0.72 : 1.02), distD * (close ? 0.8 : 1), close && items.length === 1 ? 2.1 : 4);
+cam.position.set(centre.x + Math.sin(az) * Math.cos(el) * radius, centre.y + Math.sin(el) * radius, centre.z + Math.cos(az) * Math.cos(el) * radius);
+cam.lookAt(centre);
+if (!q.has('dist')) {
+  // fit every item's bounds into the frame: walk the camera in until a corner would leave it
+  const corners = [];
+  group.children.forEach(o => { const b = new THREE.Box3().setFromObject(o); if (b.isEmpty()) return; for (let c = 0; c < 8; c++) corners.push(new THREE.Vector3(c & 1 ? b.max.x : b.min.x, c & 2 ? b.max.y : b.min.y, c & 4 ? b.max.z : b.min.z)); });
+  const bb = new THREE.Box3().setFromPoints(corners); bb.getCenter(centre); centre.y = Math.max(centre.y, 0.2);
+  const dir = new THREE.Vector3(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el));
+  // binary search the distance; at each step re-aim so the projected bounds are centred
+  const tgt = centre.clone(), up = new THREE.Vector3(), right = new THREE.Vector3();
+  const place = (d) => {
+    for (let k = 0; k < 4; k++) {
+      cam.position.copy(tgt).addScaledVector(dir, d); cam.lookAt(tgt); cam.updateMatrixWorld();
+      let x0 = 9, x1 = -9, y0 = 9, y1 = -9;
+      for (const c of corners) { const v = c.clone().project(cam); x0 = Math.min(x0, v.x); x1 = Math.max(x1, v.x); y0 = Math.min(y0, v.y); y1 = Math.max(y1, v.y); }
+      const hh = Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2) * d;
+      up.setFromMatrixColumn(cam.matrixWorld, 1); right.setFromMatrixColumn(cam.matrixWorld, 0);
+      tgt.addScaledVector(up, (y0 + y1) / 2 * hh).addScaledVector(right, (x0 + x1) / 2 * hh * cam.aspect);
+    }
+  };
+  let lo = 0.5, hi = 80;
+  for (let it = 0; it < 30; it++) {
+    const d = (lo + hi) / 2; place(d);
+    const fits = corners.every(c => { const v = c.clone().project(cam); return Math.abs(v.x) < 0.93 && Math.abs(v.y) < 0.86 && v.z < 1; });
+    if (fits) hi = d; else lo = d;
+  }
+  place(hi); centre.copy(tgt);
+  window.__fit = { hi, bb: [bb.min.toArray(), bb.max.toArray()], n: corners.length };
+}
+if (q.has('dist')) { const d = +q.get('dist'); cam.position.copy(centre).add(new THREE.Vector3(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el)).multiplyScalar(d)); cam.lookAt(centre); }
+key.position.set(centre.x + Math.sin(kaz) * Math.cos(kel) * 14, Math.sin(kel) * 14, centre.z + Math.cos(kaz) * Math.cos(kel) * 14); key.target.position.copy(centre);
+const sc = key.shadow.camera; const ext = Math.max(gw, gd) * 0.75 + 7; sc.left = -ext; sc.right = ext; sc.top = ext; sc.bottom = -ext; sc.near = 0.5; sc.far = 60; sc.updateProjectionMatrix();
+
+renderer.render(scene, cam); renderer.render(scene, cam);
+for (const l of labels) {
+  const v = l.pos.clone().project(cam);
+  const d = document.createElement('div'); d.className = 'lab'; d.textContent = l.text;
+  d.style.left = ((v.x + 1) / 2 * W) + 'px'; d.style.top = ((1 - v.y) / 2 * H) + 'px'; document.body.appendChild(d);
+}
+document.getElementById('hud').textContent = `props-b  style=${style}  materials=${matNote}  detail=${detail}  items=${items.length}  tris=${stats.reduce((a, s) => a + s.tris, 0)}`;
+requestAnimationFrame(() => requestAnimationFrame(() => { window.__ready = true; }));
+</script></body></html>

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tilecrawl app dev</title>
+<style>
+html,body{margin:0;height:100%;background:#050505;overflow:hidden}
+#wrap{position:fixed;inset:0}
+#labels{position:fixed;inset:0;pointer-events:none;overflow:hidden}
+.tc-label{font:600 13px/1 Georgia,serif;color:#ece4d2;background:rgba(16,15,13,.82);border:1px solid #7db4d8;min-width:20px;height:20px;display:flex;align-items:center;justify-content:center;padding:0 4px;box-sizing:border-box}
+#hud{position:fixed;left:8px;bottom:6px;font:11px monospace;color:#8a93a6;pointer-events:none;white-space:pre}
+</style>
+<script type="importmap">{"imports":{"three":"/node_modules/three/build/three.module.js","three/addons/":"/node_modules/three/examples/jsm/"}}</script>
+</head><body>
+<div id="wrap"><canvas id="scene"></canvas></div><div id="labels"></div><div id="hud"></div>
+<script type="module">
+// Query: code | seed style size density corridors dressing elevation hazards; mood view cutaway labels
+// minis secrets turntable setting (carved | table) az el dist tx ty tz hud
+// rake=1 (dev only): lamp key light to 20 deg elevation, from azimuth rakeaz (default 120), for relief close-ups
+import { createApp } from '/src/app.js';
+import { decodeCode } from '/src/code.js';
+import * as THREE from 'three';
+const q = new URLSearchParams(location.search);
+const app = createApp({ canvas: document.getElementById('scene'), labelLayer: document.getElementById('labels') });
+window.app = app;
+const s = (q.get('code') && decodeCode(q.get('code'))) || {};
+for (const k of ['seed', 'style']) if (q.has(k)) s[k] = q.get(k);
+for (const k of ['size', 'density', 'corridors', 'dressing', 'elevation', 'hazards']) if (q.has(k)) s[k] = +q.get(k);
+const flag = (k, d) => q.has(k) ? q.get(k) !== '0' && q.get(k) !== 'false' : d;
+app.setView({ mood: q.get('mood') || 'lamp', preset: q.get('view') || 'iso', cutaway: flag('cutaway', false), labels: flag('labels', false),
+  minis: flag('minis', false), setting: q.get('setting') || 'carved', revealSecrets: flag('secrets', false), turntable: flag('turntable', false), animate: false });
+const t0 = performance.now();
+await app.generate(s);
+const genMs = performance.now() - t0;
+const vs = {};
+for (const k of ['az', 'el', 'dist', 'tx', 'ty', 'tz']) if (q.has(k)) vs[k] = +q.get(k);
+if (Object.keys(vs).length) app.stage.setViewState(vs);
+// numeric wall height: 0 full, 0.5 half, 1 low (the app view holds a boolean for now)
+const cutV = q.has('cutaway') ? (isFinite(+q.get('cutaway')) ? +q.get('cutaway') : (flag('cutaway', false) ? 1 : 0)) : 0;
+app.build.setCutaway(cutV, true);
+if (flag('rake', false)) {
+  const st = app.stage, key = [];
+  st.scene.traverse(o => { if (o.isDirectionalLight && o.castShadow) key.push(o); });
+  const L = key[0], c = st.controls.target, az = (q.has('rakeaz') ? +q.get('rakeaz') : 120) * Math.PI / 180, el = 20 * Math.PI / 180;
+  L.position.set(c.x + 60 * Math.cos(el) * Math.sin(az), c.y + 60 * Math.sin(el), c.z + 60 * Math.cos(el) * Math.cos(az));
+  L.target.position.copy(c); L.updateMatrixWorld(); L.target.updateMatrixWorld();
+  const sc = L.shadow.camera;   // frustum around the close-up area only: sharper map, and the stage's fit assumed the old angle
+  sc.position.copy(L.position); sc.up.set(0, 1, 0); sc.lookAt(c); sc.updateMatrixWorld();
+  sc.left = -14; sc.right = 14; sc.bottom = -14; sc.top = 14; sc.near = 20; sc.far = 110; sc.updateProjectionMatrix();
+  window.__rake = { pos: L.position.toArray(), n: key.length };
+}
+let frames = 0;
+const off = app.stage.onFrame(() => {
+  frames++;
+  if (frames === 3) {
+    window.__ready = true;
+    const st = app.stats();
+    window.__stats = { ...st, genMs };
+    if (flag('hud', false)) document.getElementById('hud').textContent =
+      `${app.code}  calls ${st.calls}  tris ${st.triangles}  meshes ${st.build.meshes}  setting ${st.build.setting ? st.build.setting.draws + ' draws ' + st.build.setting.tris + ' tris ' + st.build.setting.ms + ' ms' : 'none'}  build ${st.build.buildMs.toFixed(0)} ms  total ${genMs.toFixed(0)} ms`;
+    off();
+    // Software GL is too slow for a live loop during screenshots: keep the drawn frame unless anim=1.
+    if (!flag('anim', false)) {
+      if (app.stage.setPaused) {
+        // the stage draws through its post chain; pausing keeps the last frame on the canvas
+        app.stage.setPaused(true);
+        window.__renderOnce = () => { app.stage.renderNow(); return app.stats(); };
+      } else {
+        const r = app.stage.renderer, real = r.render.bind(r);
+        r.render = () => {};
+        window.__renderOnce = () => { real(app.stage.scene, app.stage.camera); return app.stats(); };
+      }
+    }
+  }
+});
+app.stage.requestRender();
+</script>
+</body></html>

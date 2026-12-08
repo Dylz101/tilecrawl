@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stage dev</title>
+<style>html,body{margin:0;height:100%;background:#050505;overflow:hidden}#wrap{position:fixed;inset:0}#hud{position:fixed;left:8px;top:6px;font:11px monospace;color:#8a93a6;pointer-events:none}</style>
+<script type="importmap">{"imports":{"three":"/node_modules/three/build/three.module.js","three/addons/":"/node_modules/three/examples/jsm/"}}</script>
+</head><body>
+<div id="wrap"><canvas id="c"></canvas></div><div id="hud"></div>
+<script type="module">
+import * as THREE from 'three';
+import { createStage } from '/src/scene/stage.js';
+const q = new URLSearchParams(location.search);
+const stage = createStage(document.getElementById('c'));
+window.stage = stage;
+
+// ---- stand-in dungeon: 15 x 11 tiles = 30 x 22 inches ----
+const MAP = [
+  'FFFFF.FFFFFFFF.',
+  'FFFFF.FFRRRRFF.',
+  'FFFFFFFFRRRRFF.',
+  'FFFFF.FFFFFFFF.',
+  'FFFFF....F.....',
+  '..F.....FFFFF..',
+  '..F.FFFFFFLLF..',
+  '..FFFF..FFLLF..',
+  '......F.FFFFF..',
+  '.FFFFFFFF.FFFFF',
+  '.FFFFFF....FFFF',
+];
+const W = 15, H = 11;
+for (const r of MAP) if (r.length !== W) throw new Error('bad row ' + r);
+const group = new THREE.Group();
+const grey = (v) => new THREE.MeshStandardMaterial({ color: new THREE.Color(v, v, v * 1.02), roughness: 0.92 });
+const noise = (() => { const c = document.createElement('canvas'); c.width = c.height = 128; const g = c.getContext('2d'); let s = 7;
+  const r = () => (s = (s * 1664525 + 1013904223) >>> 0) / 4294967296;
+  g.fillStyle = '#808080'; g.fillRect(0, 0, 128, 128);
+  for (let i = 0; i < 400; i++) { const v = 90 + r() * 90 | 0; g.fillStyle = `rgb(${v},${v},${v})`; g.fillRect(r() * 128, r() * 128, 4 + r() * 12, 4 + r() * 12); }
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; return t; })();
+const floorMats = [0.5, 0.56, 0.6, 0.52].map(grey), wallMat = grey(0.42), raisedMat = grey(0.62);
+for (const m of [...floorMats, wallMat, raisedMat]) { m.bumpMap = noise; m.bumpScale = 1.5; }
+const box = (w, h, d, x, y, z, m) => { const o = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m); o.position.set(x, y, z); group.add(o); return o; };
+const at = (x, y) => (x < 0 || y < 0 || x >= W || y >= H) ? '.' : MAP[y][x];
+const lights = [];
+const flame = (x, y, z, col = 0xffa040, strength = 1.4) => {
+  const f = new THREE.Mesh(new THREE.SphereGeometry(0.13, 10, 8), new THREE.MeshBasicMaterial({ color: col }));
+  f.scale.y = 1.6; f.position.set(x, y, z); f.userData.noShadow = true; group.add(f);
+  box(0.12, 0.5, 0.12, x, y - 0.35, z, wallMat);
+  lights.push({ x, y: y + 0.3, z, color: col, intensity: strength, distance: 9, flicker: 0.7, kind: 'flame' });
+};
+for (let ty = 0; ty < H; ty++) for (let tx = 0; tx < W; tx++) {
+  const c = at(tx, ty); if (c === '.') continue;
+  const x = tx * 2 + 1, z = ty * 2 + 1, raised = c === 'R', liquid = c === 'L';
+  const f = box(1.96, 0.5, 1.96, x, -0.25, z, floorMats[(tx * 7 + ty * 3) % 4]);
+  if (raised) box(1.96, 1.0, 1.96, x, 0.5, z, raisedMat);
+  if (liquid) { const m = new THREE.MeshStandardMaterial({ color: 0x1b0a04, emissive: 0xff5a14, emissiveIntensity: 1.6, roughness: 0.4 });
+    const l = box(1.9, 0.05, 1.9, x, 0.01, z, m); l.userData.noShadow = true;
+    lights.push({ x, y: 0.4, z, color: 0xff5a14, intensity: 1.6, distance: 8, flicker: 0.35, kind: 'glow' }); }
+  const y0 = raised ? 1 : 0;
+  const dirs = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+  dirs.forEach(([dx, dz], d) => {
+    if (at(tx + dx, ty + dz) !== '.') return;
+    const horiz = dx === 0;
+    const wx = x + dx * 0.75, wz = z + dz * 0.75;
+    box(horiz ? 2 : 0.5, 2, horiz ? 0.5 : 2, wx, y0 + 1, wz, wallMat);
+  });
+}
+// torches on wall inner faces, picked by a tile hash so the layout is stable
+for (let ty = 0; ty < H; ty++) for (let tx = 0; tx < W; tx++) {
+  const c = at(tx, ty); if (c === '.' || c === 'L') continue;
+  [[0, -1], [1, 0], [0, 1], [-1, 0]].forEach(([dx, dz], d) => {
+    if (at(tx + dx, ty + dz) !== '.' || ((tx * 5 + ty * 11 + d * 3) % 7) !== 0) return;
+    flame(tx * 2 + 1 + dx * 0.42, (c === 'R' ? 1 : 0) + 1.3, ty * 2 + 1 + dz * 0.42);
+  });
+}
+flame(4, 1.15, 3, 0xffa040, 2.2);
+box(0.7, 0.8, 0.7, 4, 0.4, 3, raisedMat);
+const cr = new THREE.Mesh(new THREE.OctahedronGeometry(0.5), new THREE.MeshStandardMaterial({ color: 0x103040, emissive: 0x50c8ff, emissiveIntensity: 2.0 }));
+cr.position.set(25, 0.6, 9); cr.scale.y = 1.7; cr.userData.noShadow = true; group.add(cr);
+lights.push({ x: 25, y: 1.0, z: 9, color: 'style', intensity: 1.2, distance: 6, flicker: 0.15, kind: 'glow' });
+box(0.8, 0.5, 0.8, 18, 0.25, 21, raisedMat); box(0.4, 0.9, 0.4, 6, 0.45, 15, raisedMat); box(1, 0.7, 0.7, 9, 0.35, 5, raisedMat);
+
+const bounds = { minX: 0, maxX: W * 2, minZ: 0, maxZ: H * 2, maxY: 3 };
+stage.setContent(group, bounds);
+stage.setLights(lights);
+stage.setMiniAnchor({ x: 5, y: 0, z: 5, dirX: 1, dirZ: 0.3 });
+const style = q.get('style') || 'dungeon';
+stage.setMood(q.get('mood') || 'lamp', style);
+const view = q.get('view') || 'iso';
+stage.setView(view, { animate: false });
+const vs = {};
+for (const k of ['az', 'el', 'dist', 'tx', 'ty', 'tz']) if (q.has(k)) vs[k] = +q.get(k);
+if (Object.keys(vs).length) stage.setViewState(vs);
+if (q.get('turntable') === '1') stage.setTurntable(true);
+
+// benchmark helper: pure render cost of the stand-in scene
+window.__bench = (n = 20) => { stage.renderNow(); const t0 = performance.now(); for (let i = 0; i < n; i++) stage.renderNow(); { const gl = stage.renderer.getContext(), px = new Uint8Array(4); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); } return (performance.now() - t0) / n; };
+let once = false;
+stage.onFrame(() => { if (!once) { once = true; requestAnimationFrame(() => requestAnimationFrame(() => { window.__ready = true; })); } return false; });
+</script></body></html>

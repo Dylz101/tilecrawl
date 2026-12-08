@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Props A dev</title>
+<style>
+html,body{margin:0;height:100%;background:#6b6b6b;overflow:hidden}
+canvas{display:block}
+#labels{position:fixed;inset:0;pointer-events:none}
+.lb{position:absolute;transform:translate(-50%,0);font:600 12px/1.2 system-ui,sans-serif;color:#f2f2f2;background:rgba(0,0,0,.55);padding:1px 6px;border-radius:3px;white-space:nowrap}
+#hud{position:fixed;left:8px;top:6px;font:11px monospace;color:#eee;background:rgba(0,0,0,.5);padding:4px 6px;white-space:pre;pointer-events:none;max-height:96vh;overflow:hidden}
+</style>
+<script type="importmap">{"imports":{"three":"/node_modules/three/build/three.module.js","three/addons/":"/node_modules/three/examples/jsm/"}}</script>
+</head><body>
+<div id="labels"></div><div id="hud"></div>
+<script type="module">
+import * as THREE from 'three';
+import { PROPS } from '/src/props/catalog.js';
+import { getPropParts, PROP_VARIANTS } from '/src/props/lib.js';
+import { createPropMaterials, tickPropMaterials } from '/src/props/materials.js';
+import { BUILDERS as A } from '/src/props/geom/a/index.js';
+import { triCount, partsBounds } from '/src/props/geom/util.js';
+
+const q = new URLSearchParams(location.search);
+const style = q.get('style') || 'dungeon';
+const close = q.get('close');
+const varQ = q.get('variant');
+const allVar = varQ === 'all';
+const variant = allVar ? 0 : +(varQ || 0);
+const detail = ['high', 'medium', 'low'].includes(q.get('detail')) ? q.get('detail') : 'high';
+let types = q.get('types') ? q.get('types').split(',') : Object.keys(A);
+if (close) types = [close];
+const WALL_Y = { torch: 0.9, banner: 0.45, shackles: 0.7 };
+
+let materialSet = null;
+if (q.get('paint') === '1') {
+  try { const pm = await import('/src/paint/materials.js'); materialSet = pm.createMaterialSet(style); }
+  catch (e) { console.warn('paint unavailable, using placeholders', e); }
+}
+const mats = createPropMaterials(materialSet, style);
+
+const W = innerWidth, H = innerHeight;
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(W, H); renderer.setPixelRatio(1);
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.05;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x6b6b6b);
+
+// layout: floor props in a grid (or one row per type for all variants); wall props in the last
+// rows (farthest from the camera) against one long test wall so it never hides anything
+const items = [];
+const cell = close ? Math.max(PROPS[close].w, PROPS[close].d) * 1.25 + 0.35 : 2.8;
+const isWall = t => PROPS[t].mount === 'wall';
+const floorT = types.filter(t => !isWall(t)), wallT = types.filter(isWall);
+const cols = close ? 1 : Math.min(types.length, +(q.get('cols') || 6));
+let row = 0;
+for (const group of [wallT, floorT]) {
+  if (!group.length) continue;
+  if (allVar || close && varQ === null) {
+    group.forEach(t => { const n = PROP_VARIANTS[t] || 1; for (let v = 0; v < n; v++) items.push({ t, v, col: v, row }); row++; });
+  } else {
+    group.forEach((t, i) => items.push({ t, v: variant, col: i % cols, row: row + Math.floor(i / cols) }));
+    row += Math.ceil(group.length / cols);
+  }
+}
+const nCols = Math.max(...items.map(i => i.col)) + 1, nRows = Math.max(...items.map(i => i.row)) + 1;
+const ox = -(nCols - 1) * cell / 2, oz = -(nRows - 1) * cell / 2;
+
+const floorMat = new THREE.MeshStandardMaterial({ color: 0x7a7a7a, roughness: 0.95 });
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), floorMat);
+floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; scene.add(floor);
+const wallMat = new THREE.MeshStandardMaterial({ color: 0x8a8580, roughness: 0.95 });
+
+const stats = [];
+const lightSpots = [];
+for (const it of items) {
+  const spec = PROPS[it.t];
+  const parts = getPropParts(it.t, it.v, { detail });
+  const g = new THREE.Group();
+  for (const p of parts) {
+    const m = new THREE.Mesh(p.geometry, mats[p.slot] || mats.stone);
+    const lit = p.slot === 'flame' || p.slot === 'glow';
+    m.castShadow = !lit; m.receiveShadow = !lit;
+    g.add(m);
+  }
+  const x = ox + it.col * cell, z = oz + it.row * cell;
+  if (spec.mount === 'wall') {
+    // test wall: its inner face is the prop's z = 0 plane
+    const wz = z - 0.4;
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(cell, 2.0, 0.5), wallMat);
+    wall.position.set(x, 1.0, wz - 0.25); wall.castShadow = wall.receiveShadow = true; scene.add(wall);
+    g.position.set(x, WALL_Y[it.t] ?? 0.5, wz);
+  } else g.position.set(x, 0, z);
+  scene.add(g);
+  if (spec.light) lightSpots.push({ x: g.position.x, y: g.position.y + spec.light.y, z: g.position.z + (spec.mount === 'wall' ? 0.2 : 0), spec });
+  const b = partsBounds(parts);
+  const tris = triCount(parts);
+  const eps = 0.005;
+  let over = [];
+  if (spec.mount === 'wall') {
+    if (b.min[2] < -eps) over.push('z<0'); if (b.max[2] > spec.d + eps) over.push('d');
+    if (b.min[1] < -eps) over.push('y<0');
+  } else {
+    if (b.max[2] > spec.d / 2 + eps || b.min[2] < -spec.d / 2 - eps) over.push('d');
+    if (b.min[1] < -eps) over.push('y<0');
+  }
+  if (b.max[0] > spec.w / 2 + eps || b.min[0] < -spec.w / 2 - eps) over.push('w');
+  if (b.max[1] > spec.h + eps) over.push('h');
+  stats.push({ type: it.t, v: it.v, tris, size: [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]].map(n => +n.toFixed(2)), cat: [spec.w, spec.h, spec.d], over: over.join(',') });
+  it.pos = new THREE.Vector3(x, 0, z + (spec.mount === 'wall' ? 0 : spec.d / 2 + 0.15));
+  it.label = `${it.t}${(allVar || PROP_VARIANTS[it.t] > 1) ? ' #' + it.v : ''}${q.get('tris') === '1' ? ' · ' + tris : ''}`;
+}
+window.__stats = stats;
+
+// lights: warm low raking key with shadow, weak cool fill
+scene.add(new THREE.HemisphereLight(0xb8c8e8, 0x505050, 0.9));
+const key = new THREE.DirectionalLight(0xffe2b8, 2.6);
+const span = Math.max(nCols, nRows) * cell;
+const rake = +(q.get('rake') ?? 22) * Math.PI / 180;
+key.position.set(-Math.cos(rake) * span * 1.4 - 4, Math.sin(rake) * (span * 1.4 + 4), span * 0.45 + 3);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+const sc = key.shadow.camera; const ext = span * 0.75 + 2;
+sc.left = -ext; sc.right = ext; sc.top = ext; sc.bottom = -ext; sc.near = 0.5; sc.far = span * 4 + 20;
+key.shadow.bias = -0.0004; key.shadow.normalBias = 0.02;
+scene.add(key);
+const fill = new THREE.DirectionalLight(0x9fb4ff, 0.35); fill.position.set(span, span * 0.4 + 2, -span * 0.3); scene.add(fill);
+if (q.get('lights') !== '0') for (const s of lightSpots.slice(0, 8)) {
+  const c = s.spec.light.color === 'style' ? mats.glow.emissive.getHex() : s.spec.light.color;
+  const pl = new THREE.PointLight(c, s.spec.light.intensity * 0.8, s.spec.light.distance * 0.5, 2); pl.position.set(s.x, s.y, s.z); scene.add(pl);
+}
+
+// camera: three-quarter view framing the grid
+const az = (+(q.get('az') ?? (close ? 22 : 35))) * Math.PI / 180, el = (+(q.get('el') ?? (close ? 28 : 38))) * Math.PI / 180;
+const camera = new THREE.PerspectiveCamera(close ? 30 : 32, W / H, 0.1, 500);
+const sizeX = nCols * cell, sizeZ = nRows * cell;
+const maxH = Math.max(...items.map(i => PROPS[i.t].h));
+const fitW = sizeX / (2 * Math.tan(camera.fov * Math.PI / 360) * camera.aspect);
+let dist = +(q.get('dist') || 0) || (close ? Math.max(1.4, fitW * 1.3 + 0.4, maxH * 2.3 + 0.5) : Math.max(sizeX * 1.0, sizeZ * 1.45) + 3);
+const closeY = close ? (isWall(close) ? (WALL_Y[close] ?? 0.5) + maxH * 0.5 : maxH * (q.get('dist') ? 0.5 : 0.38)) : 0.4;
+const target = new THREE.Vector3(0, closeY, close ? (isWall(close) ? -0.2 : 0) : 0.3);
+camera.position.set(target.x + Math.sin(az) * Math.cos(el) * dist, target.y + Math.sin(el) * dist, target.z + Math.cos(az) * Math.cos(el) * dist);
+camera.lookAt(target);
+camera.updateMatrixWorld();
+
+const lbl = document.getElementById('labels');
+function placeLabels() {
+  if (q.get('labels') === '0') return;
+  lbl.innerHTML = '';
+  for (const it of items) {
+    const p = it.pos.clone().project(camera);
+    const d = document.createElement('div'); d.className = 'lb'; d.textContent = it.label;
+    d.style.left = ((p.x + 1) / 2 * W) + 'px'; d.style.top = ((1 - p.y) / 2 * H + 4) + 'px';
+    lbl.appendChild(d);
+  }
+}
+if (q.get('stats') === '1') document.getElementById('hud').textContent = `detail ${detail}\n` + stats.map(s => `${s.type}#${s.v} ${s.tris} tris  ${s.size.join('x')} / ${s.cat.join('x')} ${s.over ? 'OVER:' + s.over : ''}`).join('\n');
+placeLabels();
+let frames = 0;
+function loop(t) {
+  tickPropMaterials(t / 1000);
+  renderer.render(scene, camera);
+  if (++frames === 2) window.__ready = true;
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body></html>

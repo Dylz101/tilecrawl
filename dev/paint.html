@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paint test bench</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0d1016; color: #e6e9ef; font: 13px/1.3 'IBM Plex Mono', ui-monospace, monospace; overflow: hidden; }
+  canvas { display: block; }
+  #hud { position: fixed; right: 10px; bottom: 8px; pointer-events: none; color: #98a2b6; }
+  #hud b { color: #e6e9ef; }
+</style>
+<script type="importmap">{"imports":{"three":"/node_modules/three/build/three.module.js","three/addons/":"/node_modules/three/examples/jsm/"}}</script>
+</head>
+<body>
+<div id="hud"></div>
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { createMaterialSet, PAINT_DEBUG } from '/src/paint/materials.js';
+import { _setQualityState } from '/src/scene/quality.js';
+import { makeReliefGeometry } from '/src/paint/relief.js';
+import { generateSurface } from '/src/paint/index.js';
+
+const q = new URLSearchParams(location.search);
+const style = q.get('style') || 'dungeon';
+const view = q.get('view') || 'slab';
+if (q.get('pom') === '0') PAINT_DEBUG.noPom = true;
+if (q.get('quality')) _setQualityState(q.get('quality'), q.get('quality'));
+const hud = document.getElementById('hud');
+const W = innerWidth, H = innerHeight;
+
+function hash(a, b) { let h = Math.imul(a, 374761393) ^ Math.imul(b, 668265263); h = Math.imul(h ^ h >>> 13, 1274126177); return ((h ^ h >>> 16) >>> 0) / 4294967296; }
+
+if (view === 'sheet') sheet(); else if (view === 'timing') timing(); else scene3d();
+
+// Paint cost of a first dungeon, with no rendering: ?view=timing&mode=before|after
+//   before: the v1 path (every slot, the ground and the carved prop stone made synchronously on
+//           the main thread at the v1 cell sizes)
+//   after:  the v2 path the app takes (warm() quick pass in the pool, ground and prop materials),
+//           then the time until every surface is at full resolution for the quality level
+async function timing() {
+  const mode = q.get('mode') || 'after';
+  const out = { mode, style, quality: (await import('/src/scene/quality.js')).getQuality() };
+  const T = () => performance.now();
+  const longest = { ms: 0 };
+  let last = T();
+  const tick = setInterval(() => { const n = T(); longest.ms = Math.max(longest.ms, n - last - 50); last = n; }, 50);
+  const t0 = T();
+  if (mode === 'before') {
+    const { generateSurface, STRUCT_SLOTS } = await import('/src/paint/index.js');
+    const per = {};
+    const cells = { floor: 224, wall: 224, trim: 224, riser: 160, liquidBed: 160, stone: 160 };
+    for (const sl of STRUCT_SLOTS) { const a = T(); generateSurface(`${style}.${sl}`, { cell: cells[sl] }); per[sl] = T() - a; }
+    for (const g of ['wood', 'iron', 'gold', 'bone', 'cloth']) { const a = T(); generateSurface(g, { cell: 128 }); per[g] = T() - a; }
+    for (const g of ['groundA', 'ground', 'cliff']) { const a = T(); generateSurface(`${style}.${g}`, { cell: 256 }); per[g] = T() - a; }
+    { const a = T(); generateSurface(`${style}.carved`, { cell: 128 }); per.carved = T() - a; }
+    out.firstDungeonPaintMs = T() - t0;
+    out.per = Object.fromEntries(Object.entries(per).map(([k, v]) => [k, Math.round(v)]));
+  } else {
+    const M = await import('/src/paint/materials.js');
+    const { STRUCT_SLOTS } = await import('/src/paint/index.js');
+    const { getGroundMaterial, getCliffMaterial } = await import('/src/build/setting/material.js');
+    const { createPropMaterials } = await import('/src/props/materials.js');
+    // the app builds the layout (seconds) between loading the paint module and asking for paint;
+    // ?delay=ms stands in for it (the pool starts and warms up during that time, as in the app)
+    const delay = +(q.get('delay') || 0);
+    if (delay) await new Promise(r => setTimeout(r, delay));
+    const t1 = T();
+    const set = M.createMaterialSet(style);
+    await set.warm([...STRUCT_SLOTS, 'stone', 'gold', 'bone', 'cloth']);
+    const t2 = T();
+    getGroundMaterial(style); getCliffMaterial(style);
+    const t3 = T();
+    createPropMaterials(set, style);
+    const t4 = T();
+    out.firstDungeonPaintMs = t4 - t1;
+    out.phases = { warm: Math.round(t2 - t1), ground: Math.round(t3 - t2), props: Math.round(t4 - t3) };
+    await M.whenSharp();
+    out.fullSharpMs = T() - t1;
+    out.pool = M.paintPoolStats();
+    out.status = set.status();
+    out.textureMB = +(M.textureMemory() / 1048576).toFixed(1);
+  }
+  clearInterval(tick);
+  out.longestMainThreadStallMs = Math.round(longest.ms);
+  hud.textContent = JSON.stringify(out);
+  window.__timing = out;
+  window.__ready = true;
+}
+
+function toImage(surface, kind) {
+  const w = surface.width, h = surface.heightPx;
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(w, h);
+  const src = kind === 'albedo' ? surface.albedo : kind === 'normal' ? surface.normal : surface.orm;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const s = ((h - 1 - y) * w + x) * 4, d = (y * w + x) * 4;   // texture row 0 is v = 0: show it at the bottom
+    if (kind === 'cavity') { img.data[d] = img.data[d + 1] = img.data[d + 2] = src[s]; }
+    else { img.data[d] = src[s]; img.data[d + 1] = src[s + 1]; img.data[d + 2] = src[s + 2]; }
+    img.data[d + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return c;
+}
+
+function sheet() {
+  const t0 = performance.now();
+  const set = createMaterialSet(style);
+  const ms = performance.now() - t0;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H; document.body.appendChild(cv);
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#0d1016'; ctx.fillRect(0, 0, W, H);
+  const sc = 0.5, cw = 1152 * sc, ch = 576 * sc;
+  const rows = ['albedo', 'normal', 'cavity'];
+  ctx.font = '12px monospace'; ctx.fillStyle = '#98a2b6';
+  ['floor', 'wall'].forEach((slot, ci) => rows.forEach((k, ri) => {
+    const s = set.slots[slot].surface;
+    const x = 12 + ci * (cw + 12), y = 26 + ri * (ch + 16);
+    ctx.drawImage(toImage(s, k), x, y, s.width * sc, s.heightPx * sc);
+    ctx.fillText(`${style}.${slot} ${k}`, x, y - 3);
+  }));
+  const sw = 104, x0 = 12 + 2 * (cw + 12);
+  ['trim', 'riser', 'liquidBed', 'stone', 'wood', 'iron', 'gold', 'bone', 'cloth', 'table'].forEach((slot, i) => {
+    const s = set.slots[slot].surface;
+    const x = x0 + (i % 2) * (sw + 8), y = 26 + Math.floor(i / 2) * (sw + 70);
+    ctx.drawImage(toImage(s, 'albedo'), x, y, sw, sw);
+    ctx.drawImage(toImage(s, 'normal'), x, y + sw + 2, sw, 48);
+    ctx.fillText(slot, x, y - 3);
+  });
+  hud.innerHTML = `<b>${style}</b> sheet, all slots ${Object.values(set.timings).reduce((a, b) => a + b, 0).toFixed(0)} ms`;
+  requestAnimationFrame(() => { window.__ready = true; });
+}
+
+function boxGeo(w, h, d) {
+  // box with UVs at 1 UV unit = 2 inches on every face, as SPEC asks for prop/structure boxes
+  const g = new THREE.BoxGeometry(w, h, d);
+  const uv = g.attributes.uv, n = g.attributes.normal, p = g.attributes.position;
+  for (let i = 0; i < uv.count; i++) {
+    const ax = Math.abs(n.getX(i)), ay = Math.abs(n.getY(i));
+    let a, b;
+    if (ax > 0.5) { a = p.getZ(i); b = p.getY(i); } else if (ay > 0.5) { a = p.getX(i); b = p.getZ(i); } else { a = p.getX(i); b = p.getY(i); }
+    uv.setXY(i, a / 2, b / 2);
+  }
+  return g;
+}
+
+function scene3d() {
+  // generate the slots this scene draws before any GL work starts, so the timing is pure CPU
+  const set = createMaterialSet(style);
+  const S = set.slots;
+  for (const k of ['floor', 'wall', 'trim', 'riser', 'table', 'wood', 'iron', 'stone', 'gold']) void S[k];
+  const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+  renderer.setPixelRatio(1); renderer.setSize(W, H);
+  renderer.shadowMap.enabled = q.get('shadow') !== '0'; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.15;
+  document.body.appendChild(renderer.domElement);
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color('#07080b');
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+
+  // table
+  const tableGeo = new THREE.PlaneGeometry(60, 60); tableGeo.rotateX(-Math.PI / 2);
+  { const uv = tableGeo.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 30, uv.getY(i) * 30); }
+  const table = new THREE.Mesh(tableGeo, S.table.material); table.position.set(5, -0.5, 4); table.receiveShadow = true; scene.add(table);
+
+  // floor patch: 5 x 4 tiles, slab sides in riser paint, displaced tops instanced per variant
+  const TX = 5, TZ = 4;
+  const nv = S.floor.surface.variants;
+  const reliefs = [];
+  for (let v = 0; v < nv; v++) reliefs.push(makeReliefGeometry(S.floor.surface, v, { segments: 40 }));
+  const assign = [];
+  for (let tz = 0; tz < TZ; tz++) for (let tx = 0; tx < TX; tx++) assign.push({ tx, tz, v: Math.floor(hash(tx + 11, tz + 3) * nv), rot: Math.floor(hash(tx + 5, tz + 17) * 4) });
+  const m4 = new THREE.Matrix4(), qt = new THREE.Quaternion(), one = new THREE.Vector3(1, 1, 1), col = new THREE.Color();
+  for (let v = 0; v < nv; v++) {
+    const list = assign.filter(a => a.v === v);
+    if (!list.length) continue;
+    const im = new THREE.InstancedMesh(reliefs[v], S.floor.material, list.length);
+    list.forEach((a, k) => {
+      qt.setFromAxisAngle(new THREE.Vector3(0, 1, 0), a.rot * Math.PI / 2);
+      m4.compose(new THREE.Vector3(a.tx * 2 + 1, 0, a.tz * 2 + 1), qt, one);
+      im.setMatrixAt(k, m4);
+      const t = 0.94 + 0.12 * hash(a.tx * 7 + 1, a.tz * 13 + 2);
+      im.setColorAt(k, col.setRGB(t, t, t));
+    });
+    im.castShadow = true; im.receiveShadow = true; scene.add(im);
+  }
+  const slabGeo = boxGeo(2, 0.5, 2);
+  const slabs = new THREE.InstancedMesh(slabGeo, S.riser.material, TX * TZ);
+  assign.forEach((a, k) => { m4.makeTranslation(a.tx * 2 + 1, -0.25 - 0.002, a.tz * 2 + 1); slabs.setMatrixAt(k, m4); });
+  slabs.castShadow = true; slabs.receiveShadow = true; scene.add(slabs);
+
+  // back wall along z = 0..0.5 inside the first tile row, faces in wall paint, body in trim paint
+  const wv = S.wall.surface.variants;
+  for (let tx = 0; tx < TX; tx++) {
+    const v = Math.floor(hash(tx + 101, 7) * wv);
+    const face = makeReliefGeometry(S.wall.surface, v, { segments: 40 });
+    face.rotateX(Math.PI / 2);
+    const fm = new THREE.Mesh(face, S.wall.material);
+    fm.position.set(tx * 2 + 1, 1, 0.5); fm.castShadow = fm.receiveShadow = true; scene.add(fm);
+    const body = new THREE.Mesh(boxGeo(2, 2, 0.5), S.trim.material);
+    body.position.set(tx * 2 + 1, 1, 0.25); body.castShadow = body.receiveShadow = true; scene.add(body);
+    const cap = new THREE.Mesh(boxGeo(2, 0.16, 0.62), S.trim.material);
+    cap.position.set(tx * 2 + 1, 2.08, 0.28); cap.castShadow = cap.receiveShadow = true; scene.add(cap);
+  }
+  for (const px of [0, 10]) {
+    const post = new THREE.Mesh(boxGeo(0.7, 2.5, 0.7), S.trim.material);
+    post.position.set(px, 1.25, 0.35); post.castShadow = post.receiveShadow = true; scene.add(post);
+  }
+  // test blocks
+  const blocks = [
+    ['wood', 1.0, 0.8, 0.9, 2.4, 4.2, 0.3], ['wood', 0.8, 1.0, 0.8, 7.6, 5.4, -0.2],
+    ['iron', 0.8, 0.8, 0.8, 6.8, 4.4, 0.5], ['iron', 0.6, 1.2, 0.6, 2.0, 6.2, 0.1],
+    ['stone', 0.9, 0.6, 0.9, 8.4, 2.4, 0.0], ['gold', 0.5, 0.35, 0.5, 4.6, 5.8, 0.4],
+  ];
+  for (const [slot, w, h, d, x, z, r] of blocks) {
+    const m = new THREE.Mesh(boxGeo(w, h, d), S[slot].material);
+    m.position.set(x, h / 2 + 0.06, z); m.rotation.y = r; m.castShadow = m.receiveShadow = true; scene.add(m);
+  }
+
+  // lighting: one low warm raking key, weak cool fill
+  const key = new THREE.DirectionalLight('#ffe0bc', 3.6);
+  key.position.set(-9, 4.2, 9).add(new THREE.Vector3(5, 0, 4)); key.target.position.set(5, 0, 4);
+  key.castShadow = true; key.shadow.mapSize.set(2048, 2048);
+  Object.assign(key.shadow.camera, { left: -10, right: 10, top: 10, bottom: -10, near: 1, far: 40 });
+  key.shadow.bias = -0.0004; key.shadow.normalBias = 0.015;
+  scene.add(key, key.target);
+  scene.add(new THREE.HemisphereLight('#7f95c0', '#1a1814', 0.35));
+  const fill = new THREE.DirectionalLight('#9fb4e0', 0.35); fill.position.set(20, 8, -6); scene.add(fill);
+
+  const cam = new THREE.PerspectiveCamera(view === 'close' ? 40 : 34, W / H, 0.05, 200);
+  if (view === 'close') { cam.position.set(5.0, 1.35, 3.3); cam.lookAt(4.3, 0.5, 0.5); }
+  else { cam.position.set(13.5, 9.5, 15.5); cam.lookAt(5, 0.2, 3.6); }
+  renderer.render(scene, cam);
+  const tsum = Object.values(set.timings).reduce((a, b) => a + b, 0);
+  hud.innerHTML = `<b>${style}</b> ${view} · slots used ${tsum.toFixed(0)} ms (${Object.entries(set.timings).map(([k, v]) => k + ' ' + v.toFixed(0)).join(', ')})`;
+  window.__timings = set.timings;
+  const finish = () => requestAnimationFrame(() => { renderer.render(scene, cam); requestAnimationFrame(() => { window.__ready = true; }); });
+  // ?sharp=1 waits for the full-resolution pass (worker pool) and draws again before reporting ready
+  if (q.get('sharp') === '1') import('/src/paint/materials.js').then(m => m.whenSharp()).then(t => { window.__sharp = t; hud.innerHTML += ` · sharp at ${t.sharp.toFixed(0)} ms`; finish(); });
+  else finish();
+  window.__tc = { renderer, scene, cam, set };
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tilecrawl render dev</title>
+<style>
+html,body{margin:0;height:100%;background:#050505;overflow:hidden}
+#wrap{position:fixed;inset:0}
+#labels{position:fixed;inset:0;pointer-events:none;overflow:hidden}
+.tc-label{font:600 13px/1 Georgia,serif;color:#ece4d2;background:rgba(16,15,13,.82);border:1px solid #7db4d8;min-width:20px;height:20px;display:flex;align-items:center;justify-content:center;padding:0 4px;box-sizing:border-box}
+#perf{position:fixed;right:8px;top:8px;font:11px/1.45 monospace;color:#cfd6e4;background:rgba(8,9,12,.72);padding:6px 8px;white-space:pre;pointer-events:none;display:none}
+</style>
+<script type="importmap">{"imports":{"three":"/node_modules/three/build/three.module.js","three/addons/":"/node_modules/three/examples/jsm/"}}</script>
+</head><body>
+<div id="wrap"><canvas id="scene"></canvas></div><div id="labels"></div><div id="perf"></div>
+<script type="module">
+// Same query parameters as dev/app.html (code | seed style size density corridors dressing elevation
+// hazards; mood view cutaway labels minis secrets turntable az el dist tx ty tz; rake rakeaz) plus:
+//   quality=auto|high|medium|low   setting=carved|table   post=0 (bypass the chain)   perf=1 (overlay)
+//   tone=aces|agx   anim=1 (keep the loop drawing after the first frame)
+//   time=<s> (pin the effect clock: reproducible flames, liquids, particles)   motion=0 (reduced motion)
+import { createApp } from '/src/app.js';
+import { decodeCode } from '/src/code.js';
+const q = new URLSearchParams(location.search);
+const flag = (k, d) => q.has(k) ? q.get(k) !== '0' && q.get(k) !== 'false' : d;
+const app = createApp({ canvas: document.getElementById('scene'), labelLayer: document.getElementById('labels') });
+window.app = app;
+const st = app.stage;
+st.setQuality(q.get('quality') || 'auto');
+if (q.has('tone')) st.setToneMapping(q.get('tone'));
+st.setPost(flag('post', true));
+if (q.has('time')) st.setFixedTime(+q.get('time'));
+if (q.has('motion')) st.setReducedMotion(q.get('motion') === '0');
+const setting = q.get('setting') || 'carved';
+const s = (q.get('code') && decodeCode(q.get('code'))) || {};
+for (const k of ['seed', 'style']) if (q.has(k)) s[k] = q.get(k);
+for (const k of ['size', 'density', 'corridors', 'dressing', 'elevation', 'hazards']) if (q.has(k)) s[k] = +q.get(k);
+app.setView({ mood: q.get('mood') || 'lamp', preset: q.get('view') || 'iso', cutaway: flag('cutaway', false), labels: flag('labels', false),
+  minis: flag('minis', true), revealSecrets: flag('secrets', false), turntable: flag('turntable', false), setting, animate: false });
+const t0 = performance.now();
+await app.generate(s);
+const genMs = performance.now() - t0;
+st.setSetting(setting, app.dungeon.style);
+st.setSettingBounds?.(app.build.settingBounds);
+const vs = {};
+for (const k of ['az', 'el', 'dist', 'tx', 'ty', 'tz']) if (q.has(k)) vs[k] = +q.get(k);
+// liquid=N | chasm: low view across the Nth pool (tile with the most liquid around it first)
+if (q.has('liquid')) {
+  const d = app.dungeon, want = q.get('liquid');
+  const cand = [];
+  for (let i = 0; i < d.w * d.h; i++) {
+    if (d.kind[i] !== 2) continue;
+    const isChasm = d.liquid && d.liquid[i] === 5;
+    if ((want === 'chasm') !== isChasm) continue;
+    const x = i % d.w, y = (i / d.w) | 0;
+    let n = 0;
+    for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) { const xx = x + a, yy = y + b; if (xx >= 0 && yy >= 0 && xx < d.w && yy < d.h && d.kind[yy * d.w + xx] === 2) n++; }
+    cand.push({ x, y, n });
+  }
+  cand.sort((a, b) => b.n - a.n || a.y - b.y || a.x - b.x);
+  const c = cand[want === 'chasm' ? 0 : (+want || 0)] || cand[0];
+  if (c) Object.assign(vs, { tx: c.x * 2 + 1, ty: 0, tz: c.y * 2 + 1, az: vs.az ?? 30, el: vs.el ?? 30, dist: vs.dist ?? 4.5 });
+}
+// door=N: the Nth arch or gate edge, seen from one side (light spilling through the opening)
+if (q.has('door')) {
+  const d = app.dungeon, list = [];
+  for (let i = 0; i < d.w * d.h; i++) for (const dir of [1, 2]) { const e = d.edges[i * 4 + dir]; if (e === 4 || e === 5 || e === 2) list.push({ i, dir, e }); }
+  const e = list[+q.get('door') || 0];
+  if (e) {
+    const x = e.i % d.w, y = (e.i / d.w) | 0;
+    const mx = e.dir === 1 ? (x + 1) * 2 : x * 2 + 1, mz = e.dir === 2 ? (y + 1) * 2 : y * 2 + 1;
+    Object.assign(vs, { tx: mx, ty: 0.8, tz: mz, az: vs.az ?? (e.dir === 1 ? 90 : 0) + (q.has('flip') ? 180 : 0), el: vs.el ?? 30, dist: vs.dist ?? 6 });
+    window.__door = { ...e, x, y, kind: ['open', 'wall', 'door', 'secret', 'arch', 'gate'][e.e] };
+  }
+}
+// torch=N: look at wall light N from inside its room (close-up of light falling off up the wall)
+if (q.has('torch')) {
+  const L = app.build.lights.filter(l => l.kind === 'flame')[+q.get('torch')] || app.build.lights[0];
+  const cx = Math.floor(L.x / 2) * 2 + 1, cz = Math.floor(L.z / 2) * 2 + 1;
+  const az = Math.atan2(cx - L.x, cz - L.z) * 180 / Math.PI;
+  Object.assign(vs, { az: vs.az ?? az, el: vs.el ?? 16, dist: vs.dist ?? 5, tx: L.x, ty: L.y - 0.5, tz: L.z });
+}
+if (Object.keys(vs).length) st.setViewState(vs);
+const cutV = q.has('cutaway') ? (isFinite(+q.get('cutaway')) ? +q.get('cutaway') : (flag('cutaway', false) ? 1 : 0)) : 0;
+app.build.setCutaway(cutV, true);
+if (flag('rake', false)) {
+  // same low raking key as dev/app.html, for relief close-ups comparable with shots/before
+  const key = [];
+  st.scene.traverse(o => { if (o.isDirectionalLight && o.castShadow) key.push(o); });
+  const L = key[0], c = st.controls.target, az = (q.has('rakeaz') ? +q.get('rakeaz') : 120) * Math.PI / 180, el = 20 * Math.PI / 180;
+  L.position.set(c.x + 60 * Math.cos(el) * Math.sin(az), c.y + 60 * Math.sin(el), c.z + 60 * Math.cos(el) * Math.cos(az));
+  L.target.position.copy(c); L.updateMatrixWorld(); L.target.updateMatrixWorld();
+  const sc = L.shadow.camera;
+  sc.position.copy(L.position); sc.up.set(0, 1, 0); sc.lookAt(c); sc.updateMatrixWorld();
+  sc.left = -14; sc.right = 14; sc.bottom = -14; sc.top = 14; sc.near = 20; sc.far = 110; sc.updateProjectionMatrix();
+  L.shadow.radius = 0.16 / (28 / L.shadow.mapSize.x); L.shadow.bias = -0.012 / 90;
+  st.invalidateShadows();
+}
+const perfEl = document.getElementById('perf');
+if (flag('perf', false)) {
+  perfEl.style.display = 'block';
+  const show = () => {
+    const p = st.getPerf();
+    perfEl.textContent = `quality  ${p.quality} (${st.requestedQuality})\nfps      ${p.fps}\nframe    ${p.frameMs} ms\ncpu      ${p.cpuMs} ms\ncalls    ${p.drawCalls} (scene ${p.sceneDrawCalls}, post ${p.postDrawCalls})\ntris     ${p.triangles.toLocaleString('en')}\npasses   ${p.passes}${p.post ? '' : ' (post off)'}`;
+  };
+  show(); setInterval(show, 500);
+}
+let frames = 0;
+const off = st.onFrame(() => {
+  frames++;
+  // ready = at least three frames after content, the last one through the whole chain with
+  // the SMAA lookup images decoded
+  if (frames >= 3 && st.chainReady) {
+    off();
+    // the callback runs before this frame's draw: draw one more complete frame, then report
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      st.renderNow();
+      // software GL runs far behind the script: a one-pixel read waits until the GPU has really
+      // finished this frame, so __ready means the picture is on screen (and screenshots are quick)
+      const gl = st.renderer.getContext();
+      st.renderer.setRenderTarget(null);
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+      const stats = app.stats();
+      window.__stats = { ...stats, genMs, perf: st.getPerf(), quality: st.quality };
+      if (!flag('anim', false)) {
+        st.setPaused(true);
+        window.__renderOnce = () => { st.renderNow(); return st.getPerf(); };
+        // software-GL cost of n complete frames (each waited for with a one-pixel read), in ms per frame
+        window.__timeFrames = (n = 3) => {
+          const buf = new Uint8Array(4), t0 = performance.now();
+          for (let i = 0; i < n; i++) { st.renderNow(); st.renderer.setRenderTarget(null); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf); }
+          return (performance.now() - t0) / n;
+        };
+      }
+      if (flag('perf', false)) perfEl.dispatchEvent(new Event('x'));
+      window.__ready = true;
+    }));
+  }
+  return frames < 3 || !st.chainReady;
+});
+st.requestRender();
+</script>
+</body></html>
